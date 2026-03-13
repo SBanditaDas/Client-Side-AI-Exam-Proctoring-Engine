@@ -1,110 +1,125 @@
 import { useRef, useState, useCallback, useEffect } from 'react';
 
 /**
- * Custom hook for zero-MB voice recognition using the native
- * Web Speech API (SpeechRecognition / webkitSpeechRecognition).
- *
- * Continuously listens for any speech and flags "Unauthorized Talking".
+ * Custom hook for zero-MB voice recognition using the Deepgram WebSocket API.
+ * Identifies speech with its VAD feature and transcripts audio in real-time.
  */
 export function useSpeechRecognition() {
-    const recognitionRef = useRef(null);
     const [isTalking, setIsTalking] = useState(false);
     const [transcript, setTranscript] = useState('');
     const [isListening, setIsListening] = useState(false);
     const [isSupported, setIsSupported] = useState(true);
+    
+    // Deepgram API details
+    const API_KEY = 'ad2614e39ec9daff1b7db6c1ef3c82a9789eeb76';
+    
+    const socketRef = useRef(null);
+    const mediaRecorderRef = useRef(null);
+    const streamRef = useRef(null);
     const talkingTimeoutRef = useRef(null);
-    const shouldRestartRef = useRef(false);
-
-    const clearTalkingFlag = useCallback(() => {
-        if (talkingTimeoutRef.current) {
-            clearTimeout(talkingTimeoutRef.current);
-        }
-        // Keep the flag active for 3 seconds after last detected speech
-        talkingTimeoutRef.current = setTimeout(() => {
-            setIsTalking(false);
-        }, 3000);
-    }, []);
-
-    const startListening = useCallback(() => {
-        const SpeechRecognition =
-            window.SpeechRecognition || window.webkitSpeechRecognition;
-
-        if (!SpeechRecognition) {
-            console.warn('[SpeechRecognition] Not supported in this browser');
-            setIsSupported(false);
-            return;
-        }
-
-        if (recognitionRef.current) {
-            try { recognitionRef.current.abort(); } catch (_) { /* no-op */ }
-        }
-
-        const recognition = new SpeechRecognition();
-        recognition.continuous = true;
-        recognition.interimResults = true;
-        recognition.lang = 'en-US';
-        recognition.maxAlternatives = 1;
-
-        recognition.onstart = () => {
-            setIsListening(true);
-        };
-
-        recognition.onresult = (event) => {
-            const lastResult = event.results[event.results.length - 1];
-            const text = lastResult[0].transcript.trim();
-
-            if (text.length > 0) {
-                setIsTalking(true);
-                setTranscript(text);
-                clearTalkingFlag();
-            }
-        };
-
-        recognition.onerror = (event) => {
-            // 'no-speech' and 'aborted' are non-fatal, onend will auto-restart
-            if (event.error === 'no-speech' || event.error === 'aborted') return;
-            console.warn("[SpeechRecognition] Error:", event.error);
-            // Don't restart here — onend always fires after onerror
-            // and handles the restart to avoid "already started" race condition
-        };
-
-        recognition.onend = () => {
-            setIsListening(false);
-            // Chrome stops listening after silence or errors.
-            // Only restart if we're still supposed to be listening.
-            if (shouldRestartRef.current) {
-                setTimeout(() => {
-                    try {
-                        recognition.start();
-                    } catch (e) {
-                        // Ignore — already started or disposed
-                    }
-                }, 300);
-            }
-        };
-
-        recognitionRef.current = recognition;
-        shouldRestartRef.current = true;
-
-        try {
-            recognition.start();
-        } catch (err) {
-            console.error('[SpeechRecognition] Failed to start:', err);
-        }
-    }, [clearTalkingFlag]);
 
     const stopListening = useCallback(() => {
-        shouldRestartRef.current = false;
-        if (recognitionRef.current) {
-            try {
-                recognitionRef.current.abort();
-            } catch (_) { /* no-op */ }
-            recognitionRef.current = null;
+        // 1. Stop MediaRecorder
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+            try { mediaRecorderRef.current.stop(); } catch (_) { /* no-op */ }
         }
-        setIsListening(false);
-        setIsTalking(false);
+        
+        // 2. Stop microphone tracks
+        if (streamRef.current) {
+            streamRef.current.getTracks().forEach(track => track.stop());
+            streamRef.current = null;
+        }
+
+        // 3. Close Deepgram WebSocket
+        if (socketRef.current) {
+            socketRef.current.close();
+            socketRef.current = null;
+        }
+
         if (talkingTimeoutRef.current) {
             clearTimeout(talkingTimeoutRef.current);
+        }
+        
+        setIsListening(false);
+        setIsTalking(false);
+    }, []);
+
+    const startListening = useCallback(async () => {
+        try {
+            // Request microphone access
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            streamRef.current = stream;
+
+            // Deepgram WebSocket URL with VAD and endpointing
+            const socketUrl = 'wss://api.deepgram.com/v1/listen?model=nova-2&vad_events=true&endpointing=500&smart_format=true';
+            
+            // Pass token via subprotocol header simulation
+            const socket = new WebSocket(socketUrl, ['token', API_KEY]);
+            socketRef.current = socket;
+
+            socket.onopen = () => {
+                setIsListening(true);
+                
+                // Once socket is open, start recording and streaming data to it
+                const mediaRecorder = new MediaRecorder(stream);
+                mediaRecorderRef.current = mediaRecorder;
+
+                mediaRecorder.addEventListener('dataavailable', event => {
+                    if (event.data.size > 0 && socket.readyState === 1) {
+                        socket.send(event.data);
+                    }
+                });
+                
+                // Send an audio packet every 250ms
+                mediaRecorder.start(250);
+            };
+
+            socket.onmessage = (message) => {
+                const received = JSON.parse(message.data);
+
+                // --- 1. SpeechStarted Event ---
+                if (received.type === 'SpeechStarted') {
+                    setIsTalking(true);
+                    if (talkingTimeoutRef.current) clearTimeout(talkingTimeoutRef.current);
+                }
+                
+                // --- 2. UtteranceEnd Event ---
+                if (received.type === 'UtteranceEnd') {
+                    // Slight delay to handle cases where speech_final comes closely behind
+                    talkingTimeoutRef.current = setTimeout(() => {
+                        setIsTalking(false);
+                    }, 500);
+                }
+
+                // --- 3. Transcripts ---
+                if (received.type === 'Results') {
+                    const transcriptObj = received.channel?.alternatives?.[0];
+                    if (transcriptObj && transcriptObj.transcript.trim().length > 0) {
+                        setTranscript(transcriptObj.transcript);
+                        
+                        // We also get speech_final to confirm pause
+                        if (received.is_final && received.speech_final) {
+                            setIsTalking(false);
+                        } else {
+                            // If it's interim, ensure talking flag is set
+                            setIsTalking(true);
+                        }
+                    }
+                }
+            };
+
+            socket.onclose = () => {
+                setIsListening(false);
+                setIsTalking(false);
+            };
+
+            socket.onerror = (error) => {
+                console.error('[Deepgram WebSocket] Error:', error);
+            };
+
+        } catch (err) {
+            console.error('[SpeechRecognition] Failed to start:', err);
+            setIsSupported(false); // Likely microphone access denied
         }
     }, []);
 
